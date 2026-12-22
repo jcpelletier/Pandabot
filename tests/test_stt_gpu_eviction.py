@@ -239,6 +239,9 @@ def test_poller_started_with_cpu_stt_when_kokoro_configured(monkeypatch):
         asyncio.run(stt.warm())
         threads_after = {t.name for t in threading.enumerate()}
         assert "stt-vram-poller" in threads_after - threads_before
+        first = stt._poller
+        asyncio.run(stt.warm())  # a client reconnecting must not add another
+        assert stt._poller is first
     finally:
         stt._poller_stop.set()
         sys.modules.pop("voice_gateway.stt", None)

@@ -67,6 +67,7 @@ _model_cpu:       object | None = None
 _was_evicted:     bool = False
 _model_lock = threading.Lock()
 _poller_stop  = threading.Event()
+_poller: threading.Thread | None = None
 
 
 def _load_whisper(device: str, compute_type: str) -> object:
@@ -209,14 +210,22 @@ def _vram_poll_loop() -> None:
     logger.info("STT VRAM poller stopped")
 
 
+def start_poller() -> None:
+    """Start the VRAM poller if it manages anything. Only ever starts one."""
+    global _poller
+    if STT_VRAM_POLL_INTERVAL_SECS <= 0 or not (STT_KOKORO_CONTAINER or STT_DEVICE == "cuda"):
+        return
+    if _poller is not None and _poller.is_alive():
+        return
+    _poller = threading.Thread(target=_vram_poll_loop, name="stt-vram-poller", daemon=True)
+    _poller.start()
+
+
 async def warm() -> None:
-    """Pre-load the primary Whisper model and start the VRAM poller. Safe to call multiple times."""
+    """Start the VRAM poller and pre-load the primary Whisper model. Safe to call multiple times."""
+    start_poller()
     loop = asyncio.get_event_loop()
     await loop.run_in_executor(None, _get_primary_model)
-    # Start poller if it manages anything: Kokoro container or cuda Whisper model.
-    if STT_VRAM_POLL_INTERVAL_SECS > 0 and (STT_KOKORO_CONTAINER or STT_DEVICE == "cuda"):
-        t = threading.Thread(target=_vram_poll_loop, name="stt-vram-poller", daemon=True)
-        t.start()
 
 
 async def transcribe(audio_path: str, _session=None) -> str | None:

@@ -327,6 +327,10 @@ async def lifespan(app: FastAPI):
         "Kokoro TTS",
     )
 
+    # Not left to the first client: the poller also keeps Kokoro on the right side
+    # of the GPU while no terminal is connected.
+    warm_task = asyncio.create_task(stt.warm())
+
     yield
 
     # Shutdown

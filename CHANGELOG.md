@@ -1,5 +1,9 @@
 # Changelog
 
+## v270
+
+- fix(gateway): the VRAM poller starts with the gateway instead of on the first terminal connection, and only once. After a restart with no terminal connected, nothing was managing the GPU; each reconnect also added another poller. Whisper is preloaded at startup too.
+
 ## v269
 
 - ci: install the voice gateway's web packages (fastapi, uvicorn, python-multipart) so its tests can run.
