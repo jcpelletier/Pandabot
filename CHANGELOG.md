@@ -1,5 +1,9 @@
 # Changelog
 
+## v267
+
+- docs: the example config and README use the current DeepSeek model name, `deepseek-flash` (V4.1 Flash). DeepSeek retired V4 Flash and keeps `deepseek-v4-flash` only as an alias.
+
 ## v266
 
 - feat(family): family wall board tools behind `ENABLE_FAMILY_BOARD`: `query_family_board`, `family_task_metrics`, `manage_family_chore`, `mark_family_chore` and `family_calendar`. They talk to the FamilyChores board server over HTTP (`FAMILY_BOARD_URL`), so the board keeps its database, audit trail and calendar credentials. Writes preview first and run on "yes" (passed as `extra_confirm_tools`). Requires FamilyChores' `/api/board/today` and `/api/board/instances`.
