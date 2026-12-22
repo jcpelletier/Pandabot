@@ -205,52 +205,21 @@ def test_poller_not_started_when_interval_zero(monkeypatch):
         sys.modules.pop("voice_gateway.stt", None)
 
 
-def test_poller_stops_kokoro_on_low_vram(stt_cuda, monkeypatch):
-    """Poller must call docker stop when VRAM drops, even when STT is on CPU."""
-    stopped = []
-    monkeypatch.setattr(stt_cuda, "STT_KOKORO_CONTAINER", "kokoro")
-    monkeypatch.setattr(stt_cuda, "_get_gpu_free_mb", _fake_free_mb(400))
-
-    def fake_run(cmd, **kw):
-        stopped.append(cmd)
-        class R: returncode = 0; stderr = ""
-        return R()
-    monkeypatch.setattr(stt_cuda.subprocess, "run", fake_run)
-
-    stt_cuda._stop_kokoro()
-
-    assert any("stop" in c and "kokoro" in c for c in stopped)
-    assert stt_cuda._kokoro_stopped is True
-
-
-def test_poller_starts_kokoro_on_vram_recovery(stt_cuda, monkeypatch):
-    """Poller must call docker start when VRAM recovers after gaming."""
-    stt_cuda._kokoro_stopped = True
-    started = []
-    monkeypatch.setattr(stt_cuda, "STT_KOKORO_CONTAINER", "kokoro")
-
-    def fake_run(cmd, **kw):
-        started.append(cmd)
-        class R: returncode = 0; stderr = ""
-        return R()
-    monkeypatch.setattr(stt_cuda.subprocess, "run", fake_run)
-
-    stt_cuda._start_kokoro()
-
-    assert any("start" in c and "kokoro" in c for c in started)
-    assert stt_cuda._kokoro_stopped is False
-
-
-def test_poller_skips_kokoro_when_container_name_empty(stt_cuda, monkeypatch):
-    """STT_KOKORO_CONTAINER='' must disable Kokoro management."""
-    monkeypatch.setattr(stt_cuda, "STT_KOKORO_CONTAINER", "")
+def test_poller_hands_kokoro_to_gpu_mode(stt_cuda, monkeypatch):
+    """Each poll passes the free VRAM and thresholds to gpu_mode.reconcile."""
     calls = []
-    monkeypatch.setattr(stt_cuda.subprocess, "run", lambda *a, **k: calls.append(a))
 
-    stt_cuda._stop_kokoro()
-    stt_cuda._start_kokoro()
+    def fake_reconcile(*args):
+        calls.append(args)
+        stt_cuda._poller_stop.set()
 
-    assert calls == []
+    monkeypatch.setattr(stt_cuda, "STT_VRAM_POLL_INTERVAL_SECS", 0.01)
+    monkeypatch.setattr(stt_cuda, "_get_gpu_free_mb", _fake_free_mb(2000))
+    monkeypatch.setattr(stt_cuda.gpu_mode, "reconcile", fake_reconcile)
+
+    stt_cuda._vram_poll_loop()
+
+    assert calls == [(2000, 1000, 3000)]
 
 
 def test_poller_started_with_cpu_stt_when_kokoro_configured(monkeypatch):

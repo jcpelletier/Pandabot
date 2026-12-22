@@ -124,10 +124,45 @@ async def synthesize(
 _SENTENCE_SPLIT_RE = re.compile(r'(?<=[.!?])\s+')
 
 
-def _split_sentences(text: str) -> list[str]:
-    """Split text into sentence-level chunks on punctuation boundaries."""
-    parts = _SENTENCE_SPLIT_RE.split(text)
-    return [p.strip() for p in parts if p.strip()]
+# Kokoro returns nothing until a whole request is synthesised, so a long sentence
+# is cut at clause boundaries. The first piece is short to get sound out early;
+# later ones are longer, because they are made while earlier ones play and every
+# cut costs a little natural intonation.
+_CLAUSE_RE = re.compile(r'[,;:]\s+')
+_FIRST_MIN, _FIRST_MAX = 25, 60
+_NEXT_MIN, _NEXT_MAX = 60, 140
+
+
+def take_chunk(buf: str, first: bool) -> tuple[str, str] | None:
+    """Take the next speakable chunk off *buf*, as (chunk, rest).
+
+    Returns None when more text is needed. Called on a growing buffer while the
+    LLM streams, and on complete text.
+    """
+    lo, hi = (_FIRST_MIN, _FIRST_MAX) if first else (_NEXT_MIN, _NEXT_MAX)
+    sentence = _SENTENCE_SPLIT_RE.search(buf)
+    end = sentence.start() if sentence else len(buf)
+    if end > hi:
+        # Not worth cutting if only a word or two of the sentence would be left.
+        limit = end - 15 if sentence else end
+        for m in _CLAUSE_RE.finditer(buf, lo, end):
+            if m.end() <= limit:
+                return buf[:m.start() + 1].strip(), buf[m.end():]
+    if sentence:
+        return buf[:end].strip(), buf[sentence.end():]
+    return None
+
+
+def split_chunks(text: str) -> list[str]:
+    """Split complete text into speakable chunks."""
+    chunks: list[str] = []
+    while (taken := take_chunk(text, first=not chunks)) is not None:
+        chunk, text = taken
+        if chunk:
+            chunks.append(chunk)
+    if text.strip():
+        chunks.append(text.strip())
+    return chunks
 
 
 async def synthesize_sentences(
@@ -135,15 +170,13 @@ async def synthesize_sentences(
     client_session: aiohttp.ClientSession | None = None,
     voice: str | None = None,
 ):
-    """Async generator that yields MP3 bytes for each sentence of *text*.
+    """Async generator that yields (text, MP3 bytes) for each chunk of *text*.
 
-    Sentences are split on punctuation boundaries (.!?) and synthesised
-    individually, so the first chunk is available while later sentences are
-    still being synthesised.  The caller receives an async iterable of raw
-    MP3 byte strings, one per non-empty sentence.
+    Chunks are synthesised one at a time, so the first is available while later
+    ones are still being made.
     """
     clean = _strip_markdown(text)
-    for sentence in _split_sentences(clean):
-        mp3 = await synthesize(sentence, client_session=client_session, voice=voice)
+    for chunk in split_chunks(clean):
+        mp3 = await synthesize(chunk, client_session=client_session, voice=voice)
         if mp3:
-            yield mp3
+            yield chunk, mp3

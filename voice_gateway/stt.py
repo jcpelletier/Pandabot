@@ -42,6 +42,8 @@ import os
 import subprocess
 import threading
 
+import gpu_mode
+
 logger = logging.getLogger(__name__)
 
 STT_MODEL                    = os.environ.get("STT_MODEL",                    "small")
@@ -63,7 +65,6 @@ _WHISPER_CACHE = "/opt/discord-bot/models"
 _model_primary:   object | None = None
 _model_cpu:       object | None = None
 _was_evicted:     bool = False
-_kokoro_stopped:  bool = False
 _model_lock = threading.Lock()
 _poller_stop  = threading.Event()
 
@@ -176,51 +177,12 @@ def _transcribe_sync(audio_path: str) -> str | None:
     return text or None
 
 
-def _stop_kokoro() -> None:
-    """Stop the Kokoro Docker container to reclaim its GPU VRAM for gaming."""
-    global _kokoro_stopped
-    if _kokoro_stopped or not STT_KOKORO_CONTAINER:
-        return
-    logger.info("STT poller: stopping Kokoro container %r to free VRAM", STT_KOKORO_CONTAINER)
-    try:
-        r = subprocess.run(
-            ["docker", "stop", STT_KOKORO_CONTAINER],
-            capture_output=True, text=True, timeout=15,
-        )
-        if r.returncode == 0:
-            _kokoro_stopped = True
-            logger.info("STT poller: Kokoro container stopped")
-        else:
-            logger.warning("STT poller: docker stop returned %d: %s", r.returncode, r.stderr.strip())
-    except Exception:
-        logger.exception("STT poller: failed to stop Kokoro container")
-
-
-def _start_kokoro() -> None:
-    """Start the Kokoro Docker container after VRAM recovers from a gaming session."""
-    global _kokoro_stopped
-    if not _kokoro_stopped or not STT_KOKORO_CONTAINER:
-        return
-    logger.info("STT poller: starting Kokoro container %r — VRAM recovered", STT_KOKORO_CONTAINER)
-    try:
-        r = subprocess.run(
-            ["docker", "start", STT_KOKORO_CONTAINER],
-            capture_output=True, text=True, timeout=15,
-        )
-        if r.returncode == 0:
-            _kokoro_stopped = False
-            logger.info("STT poller: Kokoro container started")
-        else:
-            logger.warning("STT poller: docker start returned %d: %s", r.returncode, r.stderr.strip())
-    except Exception:
-        logger.exception("STT poller: failed to start Kokoro container")
-
-
 def _vram_poll_loop() -> None:
     """Background daemon thread: proactively free and restore GPU residents.
 
-    On low VRAM (game launched): stops Kokoro container + unloads Whisper cuda model.
-    On VRAM recovery (game exited): starts Kokoro container + reloads Whisper cuda model.
+    Kokoro moves between GPU and CPU through gpu_mode.reconcile(), which looks at
+    Steam as well as free VRAM. The cuda Whisper model, if used, is unloaded on
+    low VRAM and reloaded once it recovers.
     Runs every STT_VRAM_POLL_INTERVAL_SECS seconds.
     """
     global _was_evicted
@@ -232,18 +194,15 @@ def _vram_poll_loop() -> None:
         if free_mb is None:
             continue
 
+        try:
+            gpu_mode.reconcile(free_mb, STT_GPU_MIN_FREE_MB, STT_GPU_RELOAD_MIN_FREE_MB)
+        except Exception:
+            logger.exception("STT poller: GPU mode check failed")
+
         if free_mb < STT_GPU_MIN_FREE_MB:
-            # VRAM low — evict all GPU residents
-            if not _kokoro_stopped:
-                logger.info("STT poller: GPU %d MB free (< %d) — evicting GPU residents", free_mb, STT_GPU_MIN_FREE_MB)
-            _stop_kokoro()
             if STT_DEVICE == "cuda" and _model_primary is not None:
                 _unload_gpu_resident_model()
         elif free_mb >= STT_GPU_RELOAD_MIN_FREE_MB:
-            # VRAM recovered — restore GPU residents
-            if _kokoro_stopped:
-                logger.info("STT poller: GPU %d MB free (≥ %d) — restoring GPU residents", free_mb, STT_GPU_RELOAD_MIN_FREE_MB)
-            _start_kokoro()
             if STT_DEVICE == "cuda" and _model_primary is None and _was_evicted:
                 _was_evicted = False
                 _get_primary_model()

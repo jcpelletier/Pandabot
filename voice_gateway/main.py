@@ -40,11 +40,13 @@ WebSocket messages (client → server):
     {type: 'speak', text, audio_b64, device_id}
         System notification pushed from the Discord bot. audio_b64 is a
         base64-encoded MP3. Client should play it immediately if not busy.
-    {type: 'speak_chunk', seq: int, audio_b64: str, device_id}
-        Sentence-level TTS chunk for a voice turn. Sent one per sentence before
-        the HTTP /transcribe response returns. Client queues and plays each
-        chunk as it arrives so audio starts before all sentences are synthesised.
-    {type: 'speak_done', total: int, device_id}
+    {type: 'speak_chunk', seq: int, text: str, turn_id: str|null, audio_b64: str,
+        device_id}
+        One sentence, or clause of a long sentence, of a voice turn. Sent before
+        the HTTP /transcribe response returns; the client plays each chunk as it
+        arrives. turn_id is whatever the client sent with /transcribe, so it can
+        ignore chunks of a turn the user interrupted.
+    {type: 'speak_done', total: int, turn_id: str|null, device_id}
         Sentinel sent after all speak_chunk events for a turn. total is the
         number of chunks sent. /transcribe returns HTTP 202 immediately after
         this event is broadcast.
@@ -67,6 +69,7 @@ import base64
 import json
 import logging
 import os
+import random
 import tempfile
 from contextlib import asynccontextmanager
 
@@ -232,6 +235,14 @@ session_manager = SessionManager()
 _ws_connections: dict[str, set[WebSocket]] = {}
 _ws_lock = asyncio.Lock()
 
+# Newest voice turn per device. When the user interrupts, the old turn is still
+# generating; this is how it knows to stop sending audio.
+_latest_turn: dict[str, str] = {}
+
+# Spoken while a lookup runs, so a slow tool call is not silence.
+_LOOKUP_PREFIXES = ("query_", "get_", "list_", "search_")
+_LOOKUP_FILLERS = ("Let me check.", "One second.", "Let me take a look.")
+
 # Cast devices reported by each client: device_id → list of friendly names
 _cast_devices: dict[str, list[str]] = {}
 
@@ -395,8 +406,12 @@ async def _process_utterance(
     device_id: str,
     voice: str | None,
     http_session: aiohttp.ClientSession,
+    turn_id: str | None = None,
 ) -> Response:
     """text → Claude loop → Kokoro TTS → WebSocket broadcast.
+
+    *turn_id* is echoed on every speak_chunk / speak_done so the client can drop
+    audio from a turn the user has interrupted.
 
     Returns 202 Accepted (TTS chunks broadcast) or 204 No Content (silent turn).
     Caller is responsible for broadcasting the 'thinking' state before calling this.
@@ -406,6 +421,19 @@ async def _process_utterance(
         'emit': pending_envelopes.append,
         'silent_tts': False,
     }
+
+    def _superseded() -> bool:
+        return turn_id is not None and _latest_turn.get(device_id) != turn_id
+
+    async def _send_chunk(seq: int, text: str, mp3: bytes) -> None:
+        await _broadcast(
+            {"type": "speak_chunk", "seq": seq, "text": text, "turn_id": turn_id,
+             "audio_b64": base64.b64encode(mp3).decode(), "device_id": device_id},
+            device_id,
+        )
+        logger.debug("speak_chunk seq=%d  %d bytes  device=%s", seq, len(mp3), device_id)
+
+    streaming_seq = 0
 
     # FAST PATH — music control intents bypass the LLM. The model has
     # been caught hallucinating "Going back to the previous track."
@@ -447,11 +475,21 @@ async def _process_utterance(
         event_loop = asyncio.get_event_loop()
         delta_queue: asyncio.Queue[str | None] = asyncio.Queue()
 
+        spoke = False
+
         def on_delta(chunk: str) -> None:
+            nonlocal spoke
             # silent_tts is set by tool calls in earlier rounds; by the time
             # on_delta fires for the final text round it is already stable.
             if not voice_ctx['silent_tts']:
+                spoke = spoke or bool(chunk.strip())
                 event_loop.call_soon_threadsafe(delta_queue.put_nowait, chunk)
+
+        def _execute_tool(name: str, params: dict) -> str:
+            # One filler per turn, and only if the model has not said anything.
+            if name.startswith(_LOOKUP_PREFIXES) and not spoke:
+                on_delta(random.choice(_LOOKUP_FILLERS) + " ")
+            return execute_tool(name, params)
 
         def _run_loop_with_ctx():
             set_voice_context(voice_ctx)
@@ -460,7 +498,7 @@ async def _process_utterance(
                     user_text,
                     history,
                     TOOL_DEFINITIONS,
-                    execute_tool,
+                    _execute_tool,
                     effective_prompt,
                     on_text_delta=on_delta,
                 )
@@ -468,9 +506,6 @@ async def _process_utterance(
                 set_voice_context(None)
                 # Always unblock the consumer — even on exception.
                 event_loop.call_soon_threadsafe(delta_queue.put_nowait, None)
-
-        # Sentence-boundary regex (same as tts._SENTENCE_SPLIT_RE but used as search).
-        _SENT_RE = _re.compile(r'(?<=[.!?])\s+')
 
         async def _stream_tts() -> int:
             """Drain delta_queue, synthesize sentences in parallel, broadcast in order.
@@ -480,48 +515,52 @@ async def _process_utterance(
             being broadcast, without hammering the TTS container with all sentences
             at once (which causes timeouts on longer responses).
             """
-            tts_queue: asyncio.Queue[asyncio.Task | None] = asyncio.Queue()
+            tts_queue: asyncio.Queue[tuple[str, asyncio.Task] | None] = asyncio.Queue()
             first_chunk = True
             _sem = asyncio.Semaphore(2)
 
             async def _synthesize(sentence: str) -> bytes | None:
                 async with _sem:
+                    if _superseded():
+                        return None
                     return await tts.synthesize(sentence, http_session, voice=voice)
 
             async def _produce() -> None:
                 buf = ""
+                first = True
+
+                async def _emit(text: str) -> None:
+                    nonlocal first
+                    if text:
+                        # The answer after a filler still wants a short first chunk.
+                        first = first and text in _LOOKUP_FILLERS
+                        await tts_queue.put((text, asyncio.create_task(_synthesize(text))))
+
                 while True:
                     chunk = await delta_queue.get()
                     if chunk is None:
                         break
                     buf += chunk
-                    while m := _SENT_RE.search(buf):
-                        sentence = buf[:m.start()].strip()
-                        buf = buf[m.end():]
-                        if sentence:
-                            await tts_queue.put(asyncio.create_task(_synthesize(sentence)))
-                if buf.strip():
-                    await tts_queue.put(asyncio.create_task(_synthesize(buf.strip())))
+                    while (taken := tts.take_chunk(buf, first)) is not None:
+                        text, buf = taken
+                        await _emit(text)
+                await _emit(buf.strip())
                 await tts_queue.put(None)
 
             async def _consume() -> int:
                 nonlocal first_chunk
                 seq = 0
                 while True:
-                    task = await tts_queue.get()
-                    if task is None:
+                    item = await tts_queue.get()
+                    if item is None:
                         break
+                    text, task = item
                     mp3 = await task
-                    if mp3:
+                    if mp3 and not _superseded():
                         if first_chunk:
                             await _broadcast({"state": "speaking", "device_id": device_id}, device_id)
                             first_chunk = False
-                        audio_b64 = base64.b64encode(mp3).decode()
-                        await _broadcast(
-                            {"type": "speak_chunk", "seq": seq, "audio_b64": audio_b64, "device_id": device_id},
-                            device_id,
-                        )
-                        logger.debug("speak_chunk seq=%d  %d bytes  device=%s", seq, len(mp3), device_id)
+                        await _send_chunk(seq, text, mp3)
                         seq += 1
                 return seq
 
@@ -556,7 +595,9 @@ async def _process_utterance(
 
     asyncio.create_task(discord_mirror.post_turn(user_text, response_text, http_session))
 
-    if voice_ctx['silent_tts']:
+    # A silent turn can still have spoken first ("Let me check." and then
+    # play_music). That audio needs its speak_done like any other.
+    if voice_ctx['silent_tts'] and streaming_seq == 0:
         asyncio.create_task(_broadcast_idle_after_delay(device_id, delay=0.2))
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -565,19 +606,14 @@ async def _process_utterance(
     if intent is not None:
         await _broadcast({"state": "speaking", "device_id": device_id}, device_id)
         seq = 0
-        async for chunk_bytes in tts.synthesize_sentences(response_text, http_session, voice=voice):
-            audio_b64 = base64.b64encode(chunk_bytes).decode()
-            await _broadcast(
-                {"type": "speak_chunk", "seq": seq, "audio_b64": audio_b64, "device_id": device_id},
-                device_id,
-            )
-            logger.debug("speak_chunk seq=%d  %d bytes  device=%s", seq, len(chunk_bytes), device_id)
+        async for text, mp3 in tts.synthesize_sentences(response_text, http_session, voice=voice):
+            await _send_chunk(seq, text, mp3)
             seq += 1
     else:
         seq = streaming_seq
 
     await _broadcast(
-        {"type": "speak_done", "total": seq, "device_id": device_id},
+        {"type": "speak_done", "total": seq, "turn_id": turn_id, "device_id": device_id},
         device_id,
     )
     logger.info("TTS done: %d chunk(s) for device %s", seq, device_id)
@@ -596,6 +632,7 @@ async def transcribe(
     request: Request,
     audio: UploadFile,
     voice: str | None = Form(default=None),
+    turn_id: str | None = Form(default=None),
     authorization: str | None = Header(default=None),
     x_device_id: str | None = Header(default=None),
     x_tts_voice: str | None = Header(default=None),
@@ -606,6 +643,8 @@ async def transcribe(
     """
     _check_bearer(authorization)
     device_id = x_device_id or "default"
+    if turn_id:
+        _latest_turn[device_id] = turn_id
     http_session: aiohttp.ClientSession = request.app.state.http_session
 
     tmp_path: str | None = None
@@ -631,7 +670,9 @@ async def transcribe(
 
         logger.info("User said: %r", user_text)
 
-        return await _process_utterance(user_text, device_id, voice or x_tts_voice, http_session)
+        return await _process_utterance(
+            user_text, device_id, voice or x_tts_voice, http_session, turn_id=turn_id,
+        )
 
     finally:
         if tmp_path:

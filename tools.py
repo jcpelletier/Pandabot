@@ -33,6 +33,7 @@ except ImportError:
     from family.cache import Cache  # noqa: F811
 
 import family_board
+import gpu_mode
 
 from pandabot_core.pm import github as _ghpm
 from pandabot_core.code_qa import query_codebase as _query_codebase
@@ -3079,20 +3080,42 @@ def manage_steam(action: str, game: str = "", confirmed: bool = False) -> str:
     return f"✅ '{g['name']}' removed — {size_gb:.1f} GB freed."
 
 
+# Steam lives in genesis's home, so it must be started and stopped as genesis.
+# discord-bot has a sudoers entry granting NOPASSWD access to /usr/games/steam
+# as genesis.
+_STEAM_CMD = ["sudo", "-u", "genesis", "-H", "/usr/games/steam"]
+_STEAM_ENV = {
+    "DISPLAY": ":0", "HOME": "/home/genesis", "USER": "genesis",
+    "XDG_RUNTIME_DIR": "/run/user/1000",
+    "PULSE_SERVER": "unix:/run/user/1000/pulse/native",
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games",
+}
+
+
 def shutdown_steam() -> str:
-    """Gracefully shut down Steam; force-kills after 10 s if it doesn't respond."""
+    """Shut down Steam, then give the GPU back to the voice stack."""
+    if not gpu_mode.steam_running():
+        gpu_mode.request_voice_mode()
+        return "Steam is not running."
+    result = _stop_steam()
+    if not gpu_mode.steam_running():
+        gpu_mode.request_voice_mode()
+        result += " Voice is moving back to the GPU."
+    return result
+
+
+def _stop_steam() -> str:
+    """Ask Steam to exit; force-kill it if it is still there after 20 s."""
     import time
 
-    check = subprocess.run(["pgrep", "-x", "steam"], capture_output=True)
-    if check.returncode != 0:
-        return "Steam is not running."
-
-    subprocess.run(["/usr/games/steam", "-shutdown"], capture_output=True)
-    time.sleep(10)
-
-    check2 = subprocess.run(["pgrep", "-x", "steam"], capture_output=True)
-    if check2.returncode != 0:
-        return "✅ Steam shut down cleanly."
+    try:
+        subprocess.run([*_STEAM_CMD, "-shutdown"], env=_STEAM_ENV, capture_output=True, timeout=15)
+    except subprocess.TimeoutExpired:
+        pass
+    for _ in range(20):
+        if not gpu_mode.steam_running():
+            return "✅ Steam shut down cleanly."
+        time.sleep(1)
 
     # Still running — force kill
     subprocess.run(["pkill", "-KILL", "-f", "steam"], capture_output=True)
@@ -3110,18 +3133,17 @@ def launch_steam() -> str:
     if check.returncode == 0:
         return "Steam is already running."
 
-    # Must run as genesis — Steam lives in genesis's home. discord-bot has a
-    # sudoers entry granting NOPASSWD access to /usr/games/steam as genesis.
+    gpu_mode.request_game_mode()
     subprocess.Popen(
-        ["sudo", "-u", "genesis", "-H", "/usr/games/steam", "-gamepadui"],
-        env={"DISPLAY": ":0", "HOME": "/home/genesis", "USER": "genesis",
-             "XDG_RUNTIME_DIR": "/run/user/1000",
-             "PULSE_SERVER": "unix:/run/user/1000/pulse/native",
-             "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games"},
+        [*_STEAM_CMD, "-gamepadui"],
+        env=_STEAM_ENV,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    return "✅ Steam launching in Big Picture mode."
+    return (
+        "✅ Steam launching in Big Picture mode. The GPU is being freed for the game, "
+        "so voice replies will be slower until Steam closes."
+    )
 
 
 def query_system(aspect: str = "stats", limit: int = 20) -> str:
@@ -4082,7 +4104,7 @@ def _build_tool_definitions() -> list[dict]:
                 "Shut down Steam on the server. Use this when the user is done gaming "
                 "and Steam is still running in the background (e.g. after disconnecting "
                 "from Moonlight without exiting Steam first). Tries a graceful shutdown "
-                "first; force-kills after 10 seconds if Steam doesn't respond."
+                "first; force-kills if Steam doesn't respond. Also moves voice back onto the GPU."
             ),
             "input_schema": {
                 "type": "object",

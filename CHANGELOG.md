@@ -1,5 +1,13 @@
 # Changelog
 
+## v268
+
+- feat(gpu): voice and Steam now share the GPU automatically (`gpu_mode.py`). `launch_steam` moves Kokoro to the CPU so the game gets the card; `shutdown_steam` moves it back. The gateway's VRAM poller checks every minute, so Steam started over Moonlight or closed from its own menu is handled too. Replaces the poller's `docker stop`, which forgot it had stopped Kokoro when the gateway restarted and left voice silent for months.
+- feat(gpu): a local LLM service (Gemma or Qwen) is stopped while its profile is not active; the bot already starts it on demand. An idle Qwen was holding 2.2 GB of VRAM.
+- fix(steam): `shutdown_steam` ran `steam -shutdown` as the bot user instead of `genesis`, who owns the Steam session.
+- feat(voice): long sentences are synthesised clause by clause, and a short "Let me check." is spoken when a lookup starts, so speech begins sooner.
+- feat(voice): `/transcribe` accepts a `turn_id`, echoed on `speak_chunk` and `speak_done`. The gateway stops sending audio for a turn the user has interrupted. Chunks also carry their text.
+
 ## v267
 
 - docs: the example config and README use the current DeepSeek model name, `deepseek-flash` (V4.1 Flash). DeepSeek retired V4 Flash and keeps `deepseek-v4-flash` only as an alias.

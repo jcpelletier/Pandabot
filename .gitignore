@@ -26,3 +26,7 @@ REVIEW.md
 stt_debug_latest.wav
 stt_raw_pcm.wav
 stt_utterance_packets.json
+
+# GPU sharing between voice and games (gpu_mode.py)
+gpu_mode.hold
+gpu_mode.lock
