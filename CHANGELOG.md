@@ -1,5 +1,9 @@
 # Changelog
 
+## v269
+
+- ci: install the voice gateway's web packages (fastapi, uvicorn, python-multipart) so its tests can run.
+
 ## v268
 
 - feat(gpu): voice and Steam now share the GPU automatically (`gpu_mode.py`). `launch_steam` moves Kokoro to the CPU so the game gets the card; `shutdown_steam` moves it back. The gateway's VRAM poller checks every minute, so Steam started over Moonlight or closed from its own menu is handled too. Replaces the poller's `docker stop`, which forgot it had stopped Kokoro when the gateway restarted and left voice silent for months.
